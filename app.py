@@ -836,6 +836,22 @@ async def _get_match_count(uid: str) -> int:
         return _match_counters.get(uid, 0)
 
 
+# Live UDP session registry: key -> state ("starting" | "connected")
+_udp_sessions: Dict[str, str] = {}
+_UDP_START_SEMAPHORE: Optional[asyncio.Semaphore] = None
+UDP_START_CONCURRENCY = int(os.environ.get("UDP_START_CONCURRENCY", "10"))
+UDP_START_JITTER = float(os.environ.get("UDP_START_JITTER", "1.5"))
+
+
+async def _udp_pace():
+    """Stagger UDP session starts so ~190 accounts don't burst simultaneously."""
+    global _UDP_START_SEMAPHORE
+    if _UDP_START_SEMAPHORE is None:
+        _UDP_START_SEMAPHORE = asyncio.Semaphore(UDP_START_CONCURRENCY)
+    await asyncio.sleep(random.uniform(0, UDP_START_JITTER))
+    return _UDP_START_SEMAPHORE
+
+
 async def _get_total_match_count() -> int:
     async with _match_counter_lock:
         return sum(_match_counters.values())
@@ -2452,8 +2468,11 @@ async def play_game_craftland(
 
         loop = asyncio.get_running_loop()
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("0.0.0.0", 0))
         optimize_udp_socket(sock)
         sock.setblocking(False)
+        udp_session_key = f"{uid_str}#{match_index}"
+        _udp_sessions[udp_session_key] = "starting"
 
         udp_key_bytes = bytes.fromhex(udp_key)
         nr_layout = (await layouts_from_mask(match_code))[1]
@@ -2464,7 +2483,11 @@ async def play_game_craftland(
         join1_hex = await build_craftland_join_packet(1, account_id, match_id, 0, udp_key_bytes, match_code)
         join2_hex = await build_craftland_join_packet(2, account_id, match_id, 1, udp_key_bytes, match_code)
 
-        await loop.sock_sendto(sock, bytes.fromhex(hello_hex), (resolved_ip, port))
+        pace_sem = await _udp_pace()
+        async with pace_sem:
+            await loop.sock_sendto(sock, bytes.fromhex(hello_hex), (resolved_ip, port))
+            await asyncio.sleep(0.05)
+        _udp_sessions[udp_session_key] = "connected"
         phase = "hello"
         phase_ts = time.time()
         auth_sent = False
@@ -2634,9 +2657,12 @@ async def play_game_craftland(
     except asyncio.CancelledError:
         raise
     except Exception as e:
+        import traceback
         print_error(f"[UDP #{match_index}] error ({type(e).__name__}): {repr(e)}", uid=uid_str)
+        print_error(f"[UDP #{match_index}] traceback: {traceback.format_exc()[-600:]}", uid=uid_str)
         return f"match #{match_index} error"
     finally:
+        _udp_sessions.pop(f"{uid_str}#{match_index}", None)
         if completed_cleanly:
             try:
                 bot_state.increment_match(uid_str, map_slot=map_slot, map_code=map_code)
@@ -3694,6 +3720,8 @@ async def handle_get_stats(request: web.Request) -> web.Response:
         "uptime": int(time.time() - bot_state.start_time),
         "workers": workers_alive,
         "active_matches": total_active,
+        "udp_sessions": len(_udp_sessions),
+        "udp_connected": sum(1 for v in _udp_sessions.values() if v == "connected"),
     })
 
 
